@@ -168,6 +168,9 @@ struct File {
     heap: bool,
     /// Its `.interface` file, for a program that does not translate.
     interface: Option<Interface>,
+    /// Build without ray queries (`no-ray-queries/`, the shadow-ray programs), taken in place of
+    /// this one on a host below ray-tracing tier 1.1 ([`for_queries`]).
+    no_rq: Option<Box<File>>,
 }
 
 /// The usable files of the folder, or why the folder was not read.
@@ -204,7 +207,80 @@ struct Interface {
 /// The usable file for program `hash` of `stage`.
 fn file(hash: &str, stage: &str) -> Option<&'static File> {
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
-    files().get(&(ReplacementHash::parse(hash)?, stage))
+    files().get(&(ReplacementHash::parse(hash)?, stage)).map(|f| for_queries(f, crate::rt::host_queries()))
+}
+
+/// `base`, or its build without ray queries when the host has none (`queries`:
+/// `crate::rt::host_queries`) and the folder has it.
+fn for_queries(base: &File, queries: bool) -> &File {
+    match &base.no_rq {
+        Some(v) if !queries => v,
+        _ => base,
+    }
+}
+
+/// Puts each file's build without ray queries (`<dir>\no-ray-queries\<same name>`) beside it. A
+/// build without ray queries traces no structure: none of the file's structure views is declared
+/// for it, nor heap structures; its interface is the file's.
+fn attach_no_ray_queries(dir: &Path, files: &mut HashMap<ReplacementKey, File>, refused: &mut u64) {
+    let sub = dir.join("no-ray-queries");
+    if !sub.is_dir() {
+        return;
+    }
+    for file in files.values_mut() {
+        let Some(name) = file.path.file_name() else {
+            continue;
+        };
+        let path = sub.join(name);
+        if !path.is_file() {
+            continue;
+        }
+        match load(&path) {
+            Ok((_, mut v)) => {
+                v.interface = file.interface.clone();
+                file.no_rq = Some(Box::new(v));
+            }
+            Err(why) => {
+                *refused += 1;
+                tracing::warn!(file = %path.display(), "shader replacement (no ray queries) refused: {why}");
+            }
+        }
+    }
+}
+
+/// Whether a replacement's container says it needs ray-tracing tier 1.1 (its `SFI0` flag
+/// `D3D_SHADER_REQUIRES_RAYTRACING_TIER_1_1`, bit 20: it traces with ray queries); false for
+/// a container that does not parse or has no `SFI0`.
+fn needs_rt_1_1(bytes: &[u8]) -> bool {
+    const RAYTRACING_TIER_1_1: u64 = 1 << 20;
+    let Ok(c) = Container::parse(bytes) else {
+        return false;
+    };
+    c.part(FourCC::SFI0)
+        .and_then(|p| p.data.get(..8))
+        .is_some_and(|d| u64::from_le_bytes(d.try_into().expect("8 bytes")) & RAYTRACING_TIER_1_1 != 0)
+}
+
+/// Whether `file` is left out on this host: it traces with ray queries and the host device has
+/// none (below tier 1.1, `crate::rt::host_queries`), where its pipeline would be refused and its
+/// dispatches dropped; the translation, with its walks, is used instead. Said once a program.
+fn left_out_without_queries(hash: &str, stage: &str, file: &File) -> bool {
+    if crate::rt::host_queries() || !needs_rt_1_1(&file.bytes) {
+        return false;
+    }
+    static SAID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if !said.iter().any(|h| h == hash) {
+        said.push(hash.to_owned());
+        tracing::info!(
+            hash,
+            stage,
+            file = %file.path.display(),
+            "shader replacement left out: it traces with ray queries, which the host device has not (below ray-tracing \
+             tier 1.1); the translation is used"
+        );
+    }
+    true
 }
 
 /// Reads the folder, once. Called at the start of `larp run` and
@@ -240,6 +316,15 @@ pub(crate) fn identity() -> [u8; 32] {
             hash.update(&(file.bytes.len() as u64).to_le_bytes());
             hash.update(&file.bytes);
             hash.update(&[u8::from(file.heap)]);
+            match &file.no_rq {
+                Some(v) => {
+                    hash.update(&(v.bytes.len() as u64).to_le_bytes());
+                    hash.update(&v.bytes);
+                }
+                None => {
+                    hash.update(&u64::MAX.to_le_bytes());
+                }
+            }
             hash.update(&(file.views.len() as u64).to_le_bytes());
             for v in &file.views {
                 hash.update(&v.slot.to_le_bytes());
@@ -401,6 +486,7 @@ fn read(dir: &Path) -> Result<HashMap<ReplacementKey, File>, String> {
             tracing::warn!(file = %path.display(), "shader replacement interface refused: {why}");
         }
     }
+    attach_no_ray_queries(dir, &mut files, &mut refused);
     REFUSED.fetch_add(refused, Relaxed);
     tracing::info!(
         folder = %dir.display(),
@@ -555,6 +641,7 @@ fn load(path: &Path) -> Result<(ReplacementKey, File), String> {
         views: Vec::new(),
         heap: false,
         interface: None,
+        no_rq: None,
     };
     Ok(((hash, stage), file))
 }
@@ -710,6 +797,9 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
     let file = file(hash, stage)?;
+    if left_out_without_queries(hash, stage, file) {
+        return None;
+    }
     let with = match with_views(host, &file.views) {
         Ok(with) => with,
         Err(why) => {
@@ -826,6 +916,9 @@ pub fn untranslated(hash: &str, stage: &str) {
 pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> Option<HostShader> {
     let file = file(hash, stage)?;
     let f = file.interface.as_ref()?;
+    if left_out_without_queries(hash, stage, file) {
+        return None;
+    }
     let refuse = |why: String| {
         REFUSED.fetch_add(1, Relaxed);
         tracing::warn!(hash, stage, file = %file.path.display(), "shader replacement refused: {why}");
