@@ -245,12 +245,21 @@ fn watch_live() {
 
 fn raymiss_keep_cell() -> &'static AtomicBool {
     static KEEP: OnceLock<AtomicBool> = OnceLock::new();
-    KEEP.get_or_init(|| AtomicBool::new(std::env::var_os("LARP_RAYMISS_KEEP").is_some_and(|v| v == "1")))
+    KEEP.get_or_init(|| {
+        // With ray queries lowered to misses, skipping this program leaves
+        // stale reflection data. It shows as red bands on glass in Series S.
+        let keep = match std::env::var_os("LARP_RAYMISS_KEEP").as_deref() {
+            Some(value) => value == "1",
+            None => larp_shader::emit::sites::missed(),
+        };
+        AtomicBool::new(keep)
+    })
 }
 
 /// Whether the reflections' miss program is left out for opaque and
-/// transparent surfaces (`crate::draw`'s `sky_miss_left_out`): yes unless
-/// `LARP_RAYMISS_KEEP=1` or `raymiss=1` in `LARP_AMBIENT_LIVE`.
+/// transparent surfaces (`crate::draw`'s `sky_miss_left_out`).
+/// The miss-only translation path keeps it by default. Override with `LARP_RAYMISS_KEEP`
+/// or `raymiss` in `LARP_AMBIENT_LIVE`.
 pub(crate) fn skip_sky_miss() -> bool {
     watch_live();
     !raymiss_keep_cell().load(AtomicOrdering::Relaxed)
