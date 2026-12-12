@@ -1623,26 +1623,27 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         l.SetComputeRootDescriptorTable(2, views.image);
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
-        let run = |pso: &ID3D12PipelineState, x, y, z| {
+        let run = |name, pso: &ID3D12PipelineState, x, y, z| {
+            crate::cardzones::own(list, name);
             l.SetPipelineState(pso);
             l.Dispatch(x, y, z);
             uav_barrier(l);
         };
         match role {
             Role::Radiance => {
-                run(&pass.keep, 8, 9, 1);
-                run(&pass.mean, 1, 1, 1);
+                run("layer: ambient keep", &pass.keep, 8, 9, 1);
+                run("layer: ambient mean", &pass.mean, 1, 1, 1);
                 KEPT.store(true, Ordering::Relaxed);
             }
-            Role::Air => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
+            Role::Air => run("layer: ambient air", &pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
             Role::Resolve => {
                 if constant == 0.0 {
-                    run(&pass.place, 8, 9, 1);
-                    run(&pass.gather, 20, 12, 1);
+                    run("layer: ambient place", &pass.place, 8, 9, 1);
+                    run("layer: ambient gather", &pass.gather, 20, 12, 1);
                     GATHERED.store(true, Ordering::Relaxed);
                     gathered_for(views, false);
                 }
-                run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                run("layer: ambient raise", &pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
             Role::Miss => {
                 // The points afresh, from this frame's depth: the diffuse
@@ -1651,11 +1652,11 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 // surfaces, of the same picture's depth, and a second place
                 // and gather made the same points (~1 ms on a GTX 1080).
                 if !gathered_for(views, true) {
-                    run(&pass.place, 8, 9, 1);
-                    run(&pass.gather, 20, 12, 1);
+                    run("layer: ambient place", &pass.place, 8, 9, 1);
+                    run("layer: ambient gather", &pass.gather, 20, 12, 1);
                     GATHERED.store(true, Ordering::Relaxed);
                 }
-                run(&pass.reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                run("layer: ambient reflect", &pass.reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
         }
     }

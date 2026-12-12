@@ -956,18 +956,7 @@ pub(crate) fn report() {
         if name.starts_with(BETWEEN) {
             continue;
         }
-        let i = if let Some(rest) = name.strip_prefix(DRAWS) {
-            if rest.contains("[mesh ") { 0 } else { 1 }
-        } else if name.contains("[compute ") || name.starts_with("dispatches") {
-            2
-        } else if name.starts_with("layer") {
-            3
-        } else if name.starts_with(START) {
-            4
-        } else {
-            5
-        };
-        kinds[i] += ms;
+        kinds[work_kind(name)] += ms;
     }
     tracing::info!(
         "the card's time by kind of work (LARP_CARD_TIMES), ms a frame: mesh-shader draws {:.2}, other draws {:.2}, \
@@ -1013,6 +1002,33 @@ pub(crate) fn report() {
 /// What the name of a graphics pipeline's work starts with ([`pipeline`];
 /// [`report`] finds the draws by it).
 const DRAWS: &str = "draws: ";
+
+fn work_kind(name: &str) -> usize {
+    if let Some(draw) = name.strip_prefix(DRAWS) {
+        usize::from(!draw.starts_with("mesh ") && !draw.contains("[mesh "))
+    } else if name.starts_with("compute ") || name.contains("[compute ") || name.starts_with("dispatches") {
+        2
+    } else if name.starts_with("layer") {
+        3
+    } else if name.starts_with(START) {
+        4
+    } else {
+        5
+    }
+}
+
+#[cfg(test)]
+mod work_kind_tests {
+    use super::work_kind;
+
+    #[test]
+    fn categorizes_release_shader_labels() {
+        assert_eq!(work_kind("draws: mesh abc + pixel def"), 0);
+        assert_eq!(work_kind("draws: vertex abc + pixel def"), 1);
+        assert_eq!(work_kind("compute 34fb51b8a0312e82"), 2);
+        assert_eq!(work_kind("layer: title's barriers"), 3);
+    }
+}
 
 /// What a pipeline's work goes under: its programs, each by [`program`]
 /// and joined by " + ". Made once per pipeline and kept.
