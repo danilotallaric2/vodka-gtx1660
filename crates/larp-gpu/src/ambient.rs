@@ -763,8 +763,20 @@ void place(uint3 at : SV_DispatchThreadID) {
 #define TILE 256
 groupshared float4 tile_at[TILE];
 groupshared float3 tile_light[TILE];
+#ifdef PARALLEL_GATHER
+#define GATHER_THREADS 256
+#define GATHER_LANES 4
+groupshared float4 partial_toward[GATHER_THREADS];
+groupshared float3 partial_light[GATHER_THREADS];
+groupshared float3 partial_red[GATHER_THREADS];
+groupshared float3 partial_green[GATHER_THREADS];
+groupshared float3 partial_blue[GATHER_THREADS];
+#else
+#define GATHER_THREADS 64
+#define GATHER_LANES 1
+#endif
 [RootSignature(RS)]
-[numthreads(8, 8, 1)]
+[numthreads(8, 8, GATHER_LANES)]
 void gather(uint3 at : SV_DispatchThreadID, uint li : SV_GroupIndex) {
     bool inside = at.x < PX && at.y < PY;
     float2 size = float2(width, height);
@@ -776,13 +788,13 @@ void gather(uint3 at : SV_DispatchThreadID, uint li : SV_GroupIndex) {
     [loop]
     for (uint base = 0; base < CELLS; base += TILE) {
         GroupMemoryBarrierWithGroupSync();
-        for (uint k = li; k < TILE; k += 64) {
+        for (uint k = li; k < TILE; k += GATHER_THREADS) {
             tile_at[k] = cells[CELLS + 1 + base + k];
             tile_light[k] = cells[base + k].rgb;
         }
         GroupMemoryBarrierWithGroupSync();
         [loop]
-        for (uint j = 0; j < TILE; j++) {
+        for (uint j = at.z; j < TILE; j += GATHER_LANES) {
             float4 c = tile_at[j];
             float3 L = tile_light[j];
             float3 d = c.xyz - p;
@@ -797,6 +809,25 @@ void gather(uint3 at : SV_DispatchThreadID, uint li : SV_GroupIndex) {
             blue += w * L.b * dir;
         }
     }
+#ifdef PARALLEL_GATHER
+    partial_toward[li] = float4(toward, whole);
+    partial_light[li] = light;
+    partial_red[li] = red;
+    partial_green[li] = green;
+    partial_blue[li] = blue;
+    GroupMemoryBarrierWithGroupSync();
+    if (at.z != 0) return;
+    [unroll]
+    for (uint lane = 1; lane < GATHER_LANES; ++lane) {
+        uint peer = li + lane * 64;
+        whole += partial_toward[peer].w;
+        toward += partial_toward[peer].xyz;
+        light += partial_light[peer];
+        red += partial_red[peer];
+        green += partial_green[peer];
+        blue += partial_blue[peer];
+    }
+#endif
     if (!inside) return;
     whole = max(whole, 1e-6);
     light /= whole;
@@ -1096,7 +1127,14 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let keep = pipeline("KEEP", s!("keep"))?;
     let mean = pipeline("KEEP", s!("mean"))?;
     let place = pipeline("PLACE", s!("place"))?;
-    let gather = pipeline("GATHER", s!("gather"))?;
+    let gather = if std::env::var_os("LARP_AMBIENT_PARALLEL_GATHER").is_some_and(|v| v == "1") {
+        pipeline("GATHER\n#define PARALLEL_GATHER", s!("gather"))
+            .inspect(|_| tracing::info!("ambient: parallel gather enabled"))
+            .inspect_err(|error| tracing::warn!(%error, "ambient: parallel gather unavailable"))
+            .or_else(|_| pipeline("GATHER", s!("gather")))?
+    } else {
+        pipeline("GATHER", s!("gather"))?
+    };
     let raise = pipeline("RAISE", s!("raise"))?;
     let air = pipeline("AIR", s!("clear_air"))?;
     let reflect = pipeline("REFLECT", s!("reflect_light"))?;
