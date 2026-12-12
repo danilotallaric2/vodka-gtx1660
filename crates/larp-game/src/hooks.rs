@@ -1166,39 +1166,21 @@ pub struct FenceWait {
     pub default_compare: usize,
 }
 
-/// The audio mixer's lock leak, and the title's mode without an audio
-/// output (`apps/larp` `hooks.rs` `audio_mix_unlock`; ported from larpcity/larp 18229595).
-///
-/// `aud_mix_output_streams_q(manager, params)` (title+0x526_7720) takes the stream manager's
-/// lock and, when the manager has no output stream (`manager+0x52C` is 0), returns at once
-/// without giving it back. That happens when the title's setup of the default playback device
-/// failed (`aud_engine_init_devices_q`, title+0x43A_EA20): the engine then runs without an
-/// output (`aud_engine_set_no_output_q(engine, on)`, title+0x5A6_5430), the audio thread waits
-/// for the lock forever, nothing empties the effect command buffers the game thread fills each
-/// tick, and the title breaks in `aud_cmdbuf_write_q` (title+0x4DC_BC9D) once one is full,
-/// about 15 s in (frame 82). The early return is pointed at the function's own unlocking exit:
-/// the title then runs, without sound.
+/// The title's spatial audio endpoint initializer (`title+0x1E7_F580` on
+/// 1.0.2.1), called from `aud_engine_init_devices_q` (`title+0x43A_EA20`)
+/// with the selected `IMMDevice*`. It runs `IMMDevice::Activate(IID_ISpatialAudioClient)`
+/// through `ActivateSpatialAudioStream` and returns 0 when any step fails,
+/// which leaves the title silent. When `*force_stereo` (`title+0x9AE_A534`,
+/// `u8`) is non-zero the initializer forces stereo format selection.
+/// Detoured by `larp_hle::spatial_fallback` to diagnose COM failures and fall
+/// back to a working spatial endpoint (ported from larpcity/larp v1.3.0, #3179).
 #[derive(Debug, Clone, Copy)]
-pub struct AudioMixUnlock {
-    /// Offset in the image of the early return's `je rel32`, with its bytes.
-    pub rva: usize,
-    pub bytes: [u8; 6],
-    /// Offset in the image of the function's unlocking exit, with all its bytes.
-    pub tail: usize,
-    pub tail_bytes: [u8; 30],
-    /// `aud_engine_set_no_output_q(engine, on)`, hooked to say when the title has no output.
-    pub no_output: Function,
-}
-
-impl AudioMixUnlock {
-    /// The `je rel32` that goes to [`Self::tail`] in place of [`Self::bytes`]; `None` if the
-    /// distance does not fit.
-    pub fn patched(&self) -> Option<[u8; 6]> {
-        let rel = i32::try_from(self.tail as i64 - (self.rva as i64 + 6)).ok()?;
-        let mut code = [0x0F, 0x84, 0, 0, 0, 0];
-        code[2..].copy_from_slice(&rel.to_le_bytes());
-        Some(code)
-    }
+pub struct SpatialAudioInit {
+    /// `aud_spatial_init_q(this, device, headphones, device_changed, config) -> u32`
+    /// (`rcx`, `rdx`, `r8d`, `r9d`, `[rsp+0x28]`; returns 1 on success, 0 on failure).
+    pub init: Function,
+    /// Offset in the image of the title's `u8` force-stereo flag.
+    pub force_stereo_rva: usize,
 }
 
 /// The hooks of one build.
@@ -1288,7 +1270,9 @@ pub struct Hooks {
     pub heap_events: Option<HeapEvents>,
     pub rain_height_range: Option<RainHeightRange>,
     pub speech: Option<Speech>,
-    pub audio_mix_unlock: Option<AudioMixUnlock>,
+    pub spatial_audio_init: Option<SpatialAudioInit>,
+    /// Send the mixer's zero-output branch through the stream manager's lock release.
+    pub audio_mix_unlock: Option<Load>,
     pub first_person: Option<FirstPerson>,
     /// From SAS CNF LARP LAUNCHER 1.4.2 (SASKOMANDO, GPL-3.0, 3c3ed03; via larpcity/larp #3362):
     /// the jump to where the title turns the last frame's camera towards
@@ -2021,19 +2005,23 @@ const HOOKS: &[Hooks] = &[Hooks {
         prepare_sound: Function { rva: 0x2A9_B810, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54], rip_relative: &[] },
         prepare_with_dsp: Function { rva: 0x2A9_C100, entry: &[0x41, 0x56, 0x56, 0x57, 0x55, 0x53], rip_relative: &[] },
     }),
-    audio_mix_unlock: Some(AudioMixUnlock {
-        // je title+0x526_7CFB (the epilogue and ret that skip the unlock).
+    // Ported from larpcity/larp v1.3.0 (#3179), same build.
+    spatial_audio_init: Some(SpatialAudioInit {
+        // push rbp; push r15; push r14; push r13; push r12; push rsi; push rdi; push rbx.
+        init: Function {
+            rva: 0x1E7_F580,
+            entry: &[0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53],
+            rip_relative: &[],
+        },
+        force_stereo_rva: 0x9AE_A534,
+    }),
+    // SlyWater (vodka #930), from larpcity/larp #211. After taking the lock
+    // at +0x4B40, the mixer tests [rdi+0x52C]. The original JE skips the
+    // unlock. The normal exit passes the same manager in RCX to +0x4D9DAB0.
+    audio_mix_unlock: Some(Load {
         rva: 0x526_7747,
-        bytes: [0x0F, 0x84, 0xAE, 0x05, 0x00, 0x00],
-        // mov rcx, rdi; add rsp, 468h; pop rbx, rbp, rdi, rsi, r12, r13,
-        // r14, r15; vzeroupper; jmp title+0x4D9_DAB0 (the unlock).
-        tail: 0x526_7C7F,
-        tail_bytes: [
-            0x48, 0x89, 0xF9, 0x48, 0x81, 0xC4, 0x68, 0x04, 0x00, 0x00, 0x5B, 0x5D, 0x5F, 0x5E, 0x41, 0x5C, 0x41, 0x5D,
-            0x41, 0x5E, 0x41, 0x5F, 0xC5, 0xF8, 0x77, 0xE9, 0x13, 0x5E, 0xB3, 0xFF,
-        ],
-        // push rsi, rdi, rbx; sub rsp, 20h.
-        no_output: Function { rva: 0x5A6_5430, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
+        old: &[0x0F, 0x84, 0xAE, 0x05, 0, 0],
+        new: &[0x0F, 0x84, 0x32, 0x05, 0, 0],
     }),
     first_person: Some(FirstPerson {
         // push r15, r14, rsi, rdi, rbx.
@@ -2439,6 +2427,21 @@ mod tests {
             .expect("1.0.2.1 turn_limit entry");
         assert_eq!(l.rva, 0x87_52D4);
         assert_eq!(l.old, [0x0F, 0x87, 0x26, 0x03, 0x00, 0x00]);
+    }
+
+    #[test]
+    fn the_audio_mix_unlock_is_a_je_to_the_unlocking_exit() {
+        let p = retail().audio_mix_unlock.expect("1.0.2.1 audio_mix_unlock entry");
+        assert_eq!(p.rva, 0x526_7747);
+        let target = |bytes: &[u8]| {
+            assert_eq!(bytes.len(), 6);
+            assert_eq!(bytes[..2], [0x0F, 0x84], "je rel32");
+            let disp = i32::from_le_bytes(bytes[2..].try_into().unwrap());
+            (p.rva + 6).wrapping_add_signed(disp as isize)
+        };
+        assert_eq!(target(p.old), 0x526_7CFB);
+        assert_eq!(target(p.new), 0x526_7C7F);
+        assert!(hooks(&"0".repeat(64)).and_then(|h| h.audio_mix_unlock).is_none());
     }
 
     fn retail() -> &'static Hooks {

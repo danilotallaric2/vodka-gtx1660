@@ -12,7 +12,8 @@
 //!
 //! The compiler is dxc: the one `DXC` names, else on a Windows host the
 //! newest of the Windows Kits, else `dxc` on the path. Flags: `-O3` (dxc's
-//! default, stated); validation on, which also writes the container's hash
+//! default, stated), plus a separate -Od tiled-shadow variant for affected
+//! Blackwell drivers. Validation is on and also writes the container's hash
 //! (native D3D12 refuses a container without one outside developer mode);
 //! `-Qstrip_reflect` drops the reflection part, which no runtime reads.
 //!
@@ -26,8 +27,12 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::SystemTime;
 
+#[path = "build_support/shader_output.rs"]
+mod shader_output;
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=build_support/shader_output.rs");
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
@@ -99,10 +104,10 @@ fn dxc() -> PathBuf {
 
 /// One file compiled; written beside the output and renamed, so a reader
 /// never sees half a file, and on failure the old output stays.
-fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, no_ray_queries: bool) -> Result<(), String> {
+fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, opt: &str, no_ray_queries: bool) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
     let mut command = Command::new(dxc);
-    command.args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect"]);
+    command.args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", opt, "-Qstrip_reflect"]);
     if no_ray_queries {
         command.arg("-DLARP_NO_RAY_QUERIES");
     }
@@ -118,10 +123,47 @@ fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, no_ray_queries: bo
     std::fs::rename(&part, to).map_err(|e| format!("{}: {e}", to.display()))
 }
 
+/// The loader checks beside the executable and two directories above it.
+/// Only the usual `target/<triple>/<profile>` layout reaches the packager's
+/// shader folder that way. Stage the same files beside other Cargo builds.
+fn stage_replacements(out: &Path, built: &[PathBuf]) {
+    let cargo_out = PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"));
+    // <profile>/build/larp-<hash>/out
+    let Some(bin) = cargo_out.ancestors().nth(2)
+        .filter(|p| p.ends_with("build")).and_then(Path::parent) else {
+        println!("cargo:warning=Cannot locate the profile folder from {}", cargo_out.display());
+        return;
+    };
+    if bin.ancestors().nth(2) == out.parent() {
+        return;
+    }
+    let dir = bin.join("shader-replace");
+    println!("cargo:rerun-if-changed={}", dir.display());
+    let stage = |dir: &Path, files: &[PathBuf]| {
+        if !shader_output::stage(dir, files).unwrap_or_else(|e| panic!("{}: {e}", dir.display())) {
+            println!("cargo:warning=Leaving custom shader folder intact: {}", dir.display());
+            return false;
+        }
+        true
+    };
+    if stage(&dir, built) {
+        let no_ray_dir = out.join("no-ray-queries");
+        let no_ray: Vec<_> = built.iter().filter_map(|file| file.file_name())
+            .map(|name| no_ray_dir.join(name)).filter(|file| file.is_file()).collect();
+        if !no_ray.is_empty() {
+            stage(&dir.join("no-ray-queries"), &no_ray);
+        }
+        let sidecar = out.join("nvidia-od").join("191ecaed66eea3b1.compute.dxil");
+        if sidecar.is_file() {
+            stage(&dir.join("nvidia-od"), &[sidecar]);
+        }
+    }
+}
+
 // The output directory is locked across builds. Within a build every job
 // owns a distinct destination (and staging file). Limit parallel DXC memory
 // use even on large machines, and keep cargo -j1 serial.
-fn compile_pending(jobs: Vec<(&Path, PathBuf, &str, bool)>, failed: &mut Vec<String>) {
+fn compile_pending(jobs: Vec<(&Path, PathBuf, &str, &str, bool)>, failed: &mut Vec<String>) {
     if jobs.is_empty() {
         return;
     }
@@ -135,7 +177,7 @@ fn compile_pending(jobs: Vec<(&Path, PathBuf, &str, bool)>, failed: &mut Vec<Str
     let queue = std::sync::Mutex::new(jobs.into_iter());
     let worker = || {
         std::iter::from_fn(|| queue.lock().unwrap().next())
-            .filter_map(|(from, to, profile, no_ray_queries)| compile(&compiler, from, &to, profile, no_ray_queries).err())
+            .filter_map(|(from, to, profile, opt, no_ray_queries)| compile(&compiler, from, &to, profile, opt, no_ray_queries).err())
             .collect::<Vec<_>>()
     };
     std::thread::scope(|scope| {
@@ -149,7 +191,7 @@ fn compile_pending(jobs: Vec<(&Path, PathBuf, &str, bool)>, failed: &mut Vec<Str
 }
 
 fn replacements() {
-    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap();
     let shaders = repo.join("shaders");
     let sources = shaders.join("replace");
     let out = repo.join("target").join("shader-replace");
@@ -173,6 +215,7 @@ fn replacements() {
     newest_include(&shaders, &mut include);
     let mut jobs = Vec::new();
     let mut failed: Vec<String> = Vec::new();
+    let mut built = Vec::new();
     for path in &files {
         let (Some(name), Some(kind)) =
             (path.file_stem().and_then(|s| s.to_str()), path.extension().and_then(|e| e.to_str()))
@@ -187,8 +230,10 @@ fn replacements() {
             continue;
         };
         let from = modified(path);
+        let extension = if kind == "hlsl" { "dxil" } else { kind };
+        let to = out.join(format!("{name}.{extension}"));
+        built.push(to.clone());
         if kind != "hlsl" {
-            let to = out.join(format!("{name}.{kind}"));
             if modified(&to) < from
                 && let Err(e) = std::fs::copy(path, &to)
             {
@@ -196,23 +241,30 @@ fn replacements() {
             }
             continue;
         }
-        // The shadow-ray programs also build without ray queries (`-DLARP_NO_RAY_QUERIES`), for
-        // hosts below ray-tracing tier 1.1, which take it in place of the file (`shader_replace`).
-        let source = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-        let traces_shadow_rays = source.lines().any(|line| line.trim() == "#include \"trace_shadow_rays.hlsli\"");
-        let mut variants = vec![(out.clone(), false)];
-        if traces_shadow_rays {
-            variants.push((out.join("no-ray-queries"), true));
+        let fresh = |to: &Path| modified(to).is_some_and(|made| Some(made) >= from && Some(made) >= include);
+        if !fresh(&to) {
+            jobs.push((path.as_path(), to, profile, "-O3", false));
         }
-        for (dir, no_ray_queries) in variants {
+        if name == "191ecaed66eea3b1.compute" {
+            let dir = out.join("nvidia-od");
+            std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+            println!("cargo:rerun-if-changed={}", dir.display());
+            let od = dir.join(format!("{name}.dxil"));
+            if !fresh(&od) {
+                jobs.push((path.as_path(), od, profile, "-Od", false));
+            }
+        }
+        let source = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        if source.lines().any(|line| line.trim() == "#include \"trace_shadow_rays.hlsli\"") {
+            let dir = out.join("no-ray-queries");
             std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
             let to = dir.join(format!("{name}.dxil"));
-            if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
-                continue;
+            if !fresh(&to) {
+                jobs.push((path.as_path(), to, profile, "-O3", true));
             }
-            jobs.push((path.as_path(), to, profile, no_ray_queries));
         }
     }
     compile_pending(jobs, &mut failed);
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
+    stage_replacements(&out, &built);
 }
