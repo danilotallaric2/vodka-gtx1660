@@ -118,6 +118,36 @@ fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, no_ray_queries: bo
     std::fs::rename(&part, to).map_err(|e| format!("{}: {e}", to.display()))
 }
 
+// The output directory is locked across builds. Within a build every job
+// owns a distinct destination (and staging file). Limit parallel DXC memory
+// use even on large machines, and keep cargo -j1 serial.
+fn compile_pending(jobs: Vec<(&Path, PathBuf, &str, bool)>, failed: &mut Vec<String>) {
+    if jobs.is_empty() {
+        return;
+    }
+    let compiler = dxc();
+    let workers = std::env::var("NUM_JOBS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(1)
+        .clamp(1, 4)
+        .min(jobs.len());
+    let queue = std::sync::Mutex::new(jobs.into_iter());
+    let worker = || {
+        std::iter::from_fn(|| queue.lock().unwrap().next())
+            .filter_map(|(from, to, profile, no_ray_queries)| compile(&compiler, from, &to, profile, no_ray_queries).err())
+            .collect::<Vec<_>>()
+    };
+    std::thread::scope(|scope| {
+        let others: Vec<_> = (1..workers).map(|_| scope.spawn(worker)).collect();
+        failed.extend(worker());
+        for handle in others {
+            failed.extend(handle.join().unwrap());
+        }
+    });
+    failed.sort_unstable();
+}
+
 fn replacements() {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
     let shaders = repo.join("shaders");
@@ -141,7 +171,7 @@ fn replacements() {
     guard.lock().expect("lock shader replacement outputs");
     let mut include = None;
     newest_include(&shaders, &mut include);
-    let mut compiler: Option<PathBuf> = None;
+    let mut jobs = Vec::new();
     let mut failed: Vec<String> = Vec::new();
     for path in &files {
         let (Some(name), Some(kind)) =
@@ -180,10 +210,9 @@ fn replacements() {
             if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
                 continue;
             }
-            if let Err(e) = compile(compiler.get_or_insert_with(dxc), path, &to, profile, no_ray_queries) {
-                failed.push(e);
-            }
+            jobs.push((path.as_path(), to, profile, no_ray_queries));
         }
     }
+    compile_pending(jobs, &mut failed);
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
 }
