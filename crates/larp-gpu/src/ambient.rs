@@ -723,11 +723,24 @@ void keep(uint3 at : SV_DispatchThreadID) {
     bool held = was.a > 0.0 && !any(isnan(was.rgb)) && !any(isinf(was.rgb));
     cells[at.y * CX + at.x] = float4(held ? lerp(now, max(was.rgb, 0.0), saturate(calm)) : now, 1.0);
 }
+// Stage the reads in parallel while preserving the original summation order.
+#ifdef PARALLEL_MEAN
+groupshared float3 mean_cells[CELLS];
+[RootSignature(RS)]
+[numthreads(128, 1, 1)]
+void mean(uint lane : SV_GroupIndex) {
+    for (uint i = lane; i < CELLS; i += 128) mean_cells[i] = cells[i].rgb;
+    GroupMemoryBarrierWithGroupSync();
+    if (lane != 0) return;
+    float3 sum = 0;
+    for (uint i = 0; i < CELLS; i++) sum += mean_cells[i];
+#else
 [RootSignature(RS)]
 [numthreads(1, 1, 1)]
 void mean() {
     float3 sum = 0;
     for (uint i = 0; i < CELLS; i++) sum += cells[i].rgb;
+#endif
     float4 was = cells[CELLS];
     float3 now = sum / CELLS;
     cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, follow) : now, 1.0);
@@ -1085,7 +1098,13 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         }
     };
     let keep = pipeline("KEEP", s!("keep"))?;
-    let mean = pipeline("KEEP", s!("mean"))?;
+    let mean = if std::env::var_os("LARP_AMBIENT_PARALLEL_MEAN").is_some_and(|v| v == "1") {
+        pipeline("KEEP\n#define PARALLEL_MEAN", s!("mean"))
+            .inspect_err(|error| tracing::warn!(%error, "ambient: parallel mean unavailable"))
+            .or_else(|_| pipeline("KEEP", s!("mean")))?
+    } else {
+        pipeline("KEEP", s!("mean"))?
+    };
     let place = pipeline("PLACE", s!("place"))?;
     let gather = pipeline("GATHER", s!("gather"))?;
     let raise = pipeline("RAISE", s!("raise"))?;
