@@ -85,6 +85,9 @@ impl Opt {
 
     fn text(&self, pick: Pick) -> String {
         match pick {
+            Some(i) if matches!(self.def.target, Target::Upscaler) && self.def.choices[i].text == "off" => {
+                "Game Default (TAAU)".to_owned()
+            }
             Some(i) => self.def.choices[i].text.to_owned(),
             None if let Some(ours) = self.def.target.layer_default() => format!("default ({ours})"),
             None => match self.title {
@@ -1244,6 +1247,17 @@ mod tests {
         }
         assert_eq!(said.load(Ordering::Relaxed), 16);
         assert!(!lod_say(&said), "sixteen lines a run");
+    }
+
+    #[test]
+    fn game_default_is_a_display_label_only_for_the_upscaler() {
+        for (key, expected) in [("upscaler", "Game Default (TAAU)"), ("reflex", "off")] {
+            let def = SETTINGS.iter().find(|d| d.key == key).unwrap();
+            let i = def.choices.iter().position(|choice| choice.text == "off").unwrap();
+            let opt = Opt { def, wanted: Some(i), running: Some(i), queued: None, title: None, env: None };
+            assert_eq!(opt.text(Some(i)), expected);
+            assert_eq!(opt.def.choices[i].text, "off");
+        }
     }
 
     #[test]
