@@ -270,6 +270,15 @@ Measured with `LARP_CARD_TIMES=1` (the card's time by pass) and the frame-interv
 | 1080p / 832p (`0.77`) | `--card-budget 4850`, `--stream-budget 2000`, async compute on | 21.5 fps | 20 fps | 4,832 MB |
 | **1080p / 720p** (`0.6667`) | as above, `LARP_FRAME_RATE=30`, no `LARP_CARD_TIMES` | **23.5 fps** | **22 fps** | 4,805 MB |
 
+Two ordinary play sessions that evening with the best settings (draw distance 30%, grass distance 0.25, directional shadow maps medium, local low) were slower than the parking lot. Neither crashed. Samples are the logged frame rates with more than 500 draws a frame:
+
+| Session | Samples | Median | 5th percentile | Card memory, median / peak |
+|---|---|---|---|---|
+| 43 minutes | 460 | 20.8 fps | 18.7 fps | 5,092 / 5,352 MB |
+| 36 minutes | 391 | 20.1 fps | 18.0 fps | 5,038 / 5,523 MB |
+
+So these settings do not hold 20 fps throughout, and card memory still passes the 4,850 MB budget.
+
 What was learned:
 - Card memory is the first limit. Over the budget, textures page in and out every frame (6 ms a frame, single stalls of 67 ms) and pipelines are refused (black picture). Keep `--stream-budget` on (2000 to 2550) and give the layer a lower `--card-budget` (4850) for about 250 MB of headroom. `texture_detail` 2 levels down saved only about 100 MB: most of the memory is fixed (about 1.1 GB title textures, 0.75 GB geometry, 0.65 GB render targets, 0.64 GB title-memory copies).
 - Global illumination ultra to low was the largest single gain (about +4 fps, about 450 MB less). The screen-probe passes on ultra cost about 7 ms a frame.
