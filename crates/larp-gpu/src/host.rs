@@ -2756,12 +2756,6 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
-        // The layer raises 0x87D on a corruption message, which nothing here catches: log it
-        // with the rest (`log_messages`) instead of ending the process before it is read.
-        if let Some(m) = &messages {
-            let _ = m.SetBreakOnSeverity(D3D12_MESSAGE_SEVERITY_CORRUPTION, false);
-            let _ = m.SetBreakOnSeverity(D3D12_MESSAGE_SEVERITY_ERROR, false);
-        }
         let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
             Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
             ..Default::default()
