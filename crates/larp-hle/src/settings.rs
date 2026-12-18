@@ -960,10 +960,6 @@ unsafe fn apply_draw_scale(block: *mut u8, opts: &[Opt], scale: Option<f64>) {
     }
 }
 
-/// At the entry of `frame_settings_mgr_apply(manager, block, flag)`: our
-/// values into `block`, which the title is about to make current; the
-/// title's own values read from it first where ours are not in it.
-///
 /// The title's settings put in on a card without inline ray tracing (DXR tier 1.1: GTX 10 and
 /// 16 series), for each the file leaves at `default`. There every ray of the title's own traces
 /// misses (`larp_gpu` `rt::inline_rt`): a shadow ray that misses lights a tile of the sun's or a
@@ -988,6 +984,10 @@ fn no_inline_rt() -> bool {
     *NO.get_or_init(|| !larp_gpu::has_inline_rt())
 }
 
+/// At the entry of `frame_settings_mgr_apply(manager, block, flag)`: our
+/// values into `block`, which the title is about to make current; the
+/// title's own values read from it first where ours are not in it.
+///
 /// # Safety
 /// `block` must be the title's settings block, [`BLOCK_SIZE`] bytes,
 /// writable, and not read by another thread meanwhile.

@@ -3315,6 +3315,7 @@ thread_local! {
 /// the console's structures for it to read, so every ray misses, a defined result.
 pub fn set_host_inline_rt(on: bool) {
     HOST_INLINE_RT.store(on, std::sync::atomic::Ordering::Relaxed);
+    super::key::settings_changed();
 }
 
 /// See [`set_host_inline_rt`].
