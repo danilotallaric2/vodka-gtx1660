@@ -97,12 +97,12 @@ pub(crate) fn pascal_left_out(hash: &str) -> bool {
 }
 
 type Ask = unsafe extern "C" fn(*mut std::ffi::c_void) -> u32;
+static CORNER_EXPORT: OnceLock<usize> = OnceLock::new();
 
 /// The patch's `MeshemuCorner`, once its module is loaded; none without the
 /// patch, with an older one, or with `LARP_MESH_CORNER=0`.
 fn ask() -> Option<Ask> {
-    static FOUND: OnceLock<usize> = OnceLock::new();
-    let found = *FOUND.get_or_init(|| {
+    let found = *CORNER_EXPORT.get_or_init(|| {
         if std::env::var_os("LARP_MESH_CORNER").is_some_and(|v| v == "0") || !patch() {
             return 0;
         }
@@ -116,6 +116,11 @@ fn ask() -> Option<Ask> {
     });
     // SAFETY: the address of the export, of that type.
     (found != 0).then(|| unsafe { std::mem::transmute::<usize, Ask>(found) })
+}
+
+/// Whether corner draws can have opened a batch on a recording list.
+pub(crate) fn corner_enabled() -> bool {
+    CORNER_EXPORT.get().is_some_and(|&export| export != 0)
 }
 
 /// The vertices a group of `pso`'s corner draw, 0 if the patch draws it the
